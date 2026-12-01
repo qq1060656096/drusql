@@ -119,6 +119,8 @@ order by id desc
 | `(*Engine).RegisterFunc(name, minArgs, maxArgs, fn) error` | 注册自定义函数，需在 `Parse` 之前调用 |
 | `(*Template).Exec(data) (*Result, error)` | 执行模板，返回 `Result{SQL string, Args []any}` |
 | `(*Template).Validate(data) (ValidationErrors, error)` | 只做校验，不渲染 SQL |
+| `(*Template).Fields() []FieldInfo` | 列出模板读取的字段，含类型、是否必填、规则和说明，见[模板元信息](#模板元信息) |
+| `(*Template).Validations() []ValidationInfo` | 列出模板里的全部 `validate` |
 | `drusql.Input{...}.Data() map[string]any` | 用请求、会话、系统和其他数据构造根数据，见[外部数据](#外部数据) |
 | `drusql.Request(body, header, query) map[string]any` | 只填充 `$.request` 的简写，`query` 可省略 |
 | `drusql.InputFromHTTP(r, opts...) (Input, error)` | 用 `*http.Request` 填好 `Input` 的 `Body`、`Query`、`Header`，见[从 HTTP 请求构造](#从-http-请求构造) |
@@ -217,6 +219,61 @@ in.PathParams = params
 | `?ids[]=1` | `ids` 是数组 `["1"]`；名字以 `[]` 结尾的参数始终是数组 |
 
 查询参数和路径参数的值都是字符串。比较运算和 `int` / `numeric` 规则接受数字形式的字符串，但绑定到数值列之前请用 `|int` 转换：取决于数据库和驱动，字符串参数不一定会被隐式转换。应当是列表的参数请用 `ids[]=` 的写法，这样只有一个值时也是数组，`join` 才能正常工作。
+
+### 模板元信息
+
+`Fields()` 和 `Validations()` 不执行模板就能描述它，用来生成接口文档（如 Swagger / OpenAPI），以及把校验规则共享给前端。两者的返回值都可以直接序列化成 JSON。
+
+```
+{{validate $.request.pathParams.id rule="required|int|min:1" message="invalid id" desc="Order id"}}
+{{validate $.request.body.name rule="required|string|max:100" message=t("name_required") desc="Order name"}}
+{{validate $.request.body.items rule="required|array|max:100" message="1 to 100 items" desc="Order lines"}}
+{{validate $.request.body.items[*].sku rule="required|string" message="sku is required" desc="SKU code"}}
+update orders set name = {{$.request.body.name}}
+where id = {{$.request.pathParams.id|int}} and tenant_id = {{$.session.tenant_id}}
+{{if notIsEmpty($.request.query.status)}} and status in ({{$.request.query.status|join(",")}}) {{/if}}
+```
+
+`tpl.Fields()` 返回模板读取的全部字段，按首次出现的顺序：
+
+```json
+[
+  {"path": "$.request.pathParams.id", "in": "pathParams", "name": "id", "type": "integer", "required": true, "desc": "Order id",
+   "rules": [{"name": "required"}, {"name": "int"}, {"name": "min", "args": ["1"]}]},
+  {"path": "$.request.body.name", "in": "body", "name": "name", "type": "string", "required": true, "desc": "Order name",
+   "rules": [{"name": "required"}, {"name": "string"}, {"name": "max", "args": ["100"]}]},
+  {"path": "$.request.body.items", "in": "body", "name": "items", "type": "array", "required": true, "desc": "Order lines",
+   "rules": [{"name": "required"}, {"name": "array"}, {"name": "max", "args": ["100"]}]},
+  {"path": "$.request.body.items[*].sku", "in": "body", "name": "items[*].sku", "type": "string", "required": true, "desc": "SKU code",
+   "rules": [{"name": "required"}, {"name": "string"}]},
+  {"path": "$.session.tenant_id", "in": "session", "name": "tenant_id", "required": false},
+  {"path": "$.request.query.status", "in": "query", "name": "status", "type": "array", "required": false}
+]
+```
+
+| `FieldInfo` | 含义 | 在 OpenAPI 里的常见用途 |
+| --- | --- | --- |
+| `In` | 字段来源：`body`、`query`、`header`、`pathParams`、`session`、`system`，其他数据则是它的根名 | 参数位置，或请求体 schema |
+| `Name` | 去掉来源前缀后的路径，如 `items[*].sku`、`x-lang` | 参数名或属性名；`[*]` 表示数组元素 |
+| `Type`、`Format` | `string`、`integer`、`number`、`boolean`、`array`、`object`，未知时为空；`date` 规则对应 `Format` 为 `date` | `type`、`format` |
+| `Required` | 该字段有 `required` 规则 | `required` |
+| `Desc` | 该字段 `validate` 上的 `desc` 属性 | `description` |
+| `Rules` | 该字段的全部规则，如 `min`、`max`、`between`、`in`、`regex` | `minimum` / `minLength` / `minItems`、`enum`、`pattern` |
+
+- 类型优先取 `validate` 的规则。没有规则时按用法推断：`|int` 是整数，被 `for` 遍历或传给 `join` 的是数组，有子字段的是对象或数组。每个请求参数都写 `validate`，生成的文档才准确。
+- 循环变量会还原成完整路径：`for v in $.request.body.users` 里的 `$v.type` 列为 `$.request.body.users[*].type`。
+- `set` 写入的路径不列出，它右侧读取的路径会列出。
+- 不做任何过滤。只要请求参数时，保留 `In` 为 `body`、`query`、`header`、`pathParams` 的字段。
+
+`tpl.Validations()` 按 `validate` 标签逐条返回，并带上 message。message 是 `t("name_required")` 这类表达式时，`Message` 是表达式原文，`MessageIsExpr` 为 true：
+
+```json
+{"field": "$.request.body.name",
+ "rules": [{"name": "required"}, {"name": "string"}, {"name": "max", "args": ["100"]}],
+ "message": "t(\"name_required\")", "messageIsExpr": true, "desc": "Order name"}
+```
+
+drusql 不直接生成 OpenAPI 文档：路由、请求方法和响应结构都不在模板里，需要调用方用这些元信息自行组装。
 
 ## 模板语法
 
@@ -371,6 +428,7 @@ err := eng.RegisterFunc("mask", 1, 1, func(args []any) (any, error) {
 - 路径里的 `[*]` 按父数组下标展开，逐个元素校验；元素缺少该字段时 `required` 能检出。
 - `validate` 的路径只支持成员、下标和 `[*]`，并且只能写在模板顶层。
 - `message` 是表达式，可以是字符串，也可以是 `t("key")`；省略时使用默认文案。
+- `desc` 是可选的字段说明，如 `desc="用户名"`。它必须是字符串字面量，只用于生成文档（见[模板元信息](#模板元信息)），不影响校验。
 
 校验失败时 `Exec` 返回 `drusql.ValidationErrors`，序列化后是：
 

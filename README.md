@@ -119,6 +119,8 @@ A `validate` tag therefore takes effect before the SQL, wherever it sits in the 
 | `(*Engine).RegisterFunc(name, minArgs, maxArgs, fn) error` | Registers a custom function. Call it before `Parse` |
 | `(*Template).Exec(data) (*Result, error)` | Executes the template and returns `Result{SQL string, Args []any}` |
 | `(*Template).Validate(data) (ValidationErrors, error)` | Runs validation only, without rendering SQL |
+| `(*Template).Fields() []FieldInfo` | Lists the fields the template reads, with type, required flag, rules and description; see [Template metadata](#template-metadata) |
+| `(*Template).Validations() []ValidationInfo` | Lists the `validate` tags of the template |
 | `drusql.Input{...}.Data() map[string]any` | Builds the root data from request, session, system and other values; see [External data](#external-data) |
 | `drusql.Request(body, header, query) map[string]any` | Shorthand that fills `$.request` only; `query` is optional |
 | `drusql.InputFromHTTP(r, opts...) (Input, error)` | Fills `Body`, `Query` and `Header` of an `Input` from a `*http.Request`; see [From an HTTP request](#from-an-http-request) |
@@ -217,6 +219,61 @@ in.PathParams = params
 | `?ids[]=1` | `ids` is the array `["1"]`; a name ending in `[]` is always an array |
 
 Query values and path parameters are always strings. Comparisons and the `int` / `numeric` rules accept numeric strings, but convert with `|int` before binding to a numeric column: depending on the database and driver, a string parameter may not be converted implicitly. For a parameter that should be a list, use the `ids[]=` form so a single value is still an array and `join` works.
+
+### Template metadata
+
+`Fields()` and `Validations()` describe a template without executing it. They exist for generating API documentation (Swagger / OpenAPI, for example) and for sharing validation rules with a front end. Both return plain values that serialize to JSON as they are.
+
+```
+{{validate $.request.pathParams.id rule="required|int|min:1" message="invalid id" desc="Order id"}}
+{{validate $.request.body.name rule="required|string|max:100" message=t("name_required") desc="Order name"}}
+{{validate $.request.body.items rule="required|array|max:100" message="1 to 100 items" desc="Order lines"}}
+{{validate $.request.body.items[*].sku rule="required|string" message="sku is required" desc="SKU code"}}
+update orders set name = {{$.request.body.name}}
+where id = {{$.request.pathParams.id|int}} and tenant_id = {{$.session.tenant_id}}
+{{if notIsEmpty($.request.query.status)}} and status in ({{$.request.query.status|join(",")}}) {{/if}}
+```
+
+`tpl.Fields()` returns every field the template reads, in order of first appearance:
+
+```json
+[
+  {"path": "$.request.pathParams.id", "in": "pathParams", "name": "id", "type": "integer", "required": true, "desc": "Order id",
+   "rules": [{"name": "required"}, {"name": "int"}, {"name": "min", "args": ["1"]}]},
+  {"path": "$.request.body.name", "in": "body", "name": "name", "type": "string", "required": true, "desc": "Order name",
+   "rules": [{"name": "required"}, {"name": "string"}, {"name": "max", "args": ["100"]}]},
+  {"path": "$.request.body.items", "in": "body", "name": "items", "type": "array", "required": true, "desc": "Order lines",
+   "rules": [{"name": "required"}, {"name": "array"}, {"name": "max", "args": ["100"]}]},
+  {"path": "$.request.body.items[*].sku", "in": "body", "name": "items[*].sku", "type": "string", "required": true, "desc": "SKU code",
+   "rules": [{"name": "required"}, {"name": "string"}]},
+  {"path": "$.session.tenant_id", "in": "session", "name": "tenant_id", "required": false},
+  {"path": "$.request.query.status", "in": "query", "name": "status", "type": "array", "required": false}
+]
+```
+
+| `FieldInfo` | Meaning | Typical OpenAPI use |
+| --- | --- | --- |
+| `In` | Where the field comes from: `body`, `query`, `header`, `pathParams`, `session`, `system`, or the root name of other data | Parameter location, or the request body schema |
+| `Name` | The path without its source prefix, e.g. `items[*].sku`, `x-lang` | Parameter or property name; `[*]` means array items |
+| `Type`, `Format` | `string`, `integer`, `number`, `boolean`, `array`, `object`; empty when unknown. `Format` is `date` for the `date` rule | `type`, `format` |
+| `Required` | The field has a `required` rule | `required` |
+| `Desc` | The `desc` attribute of its `validate` tag | `description` |
+| `Rules` | All rules of the field, e.g. `min`, `max`, `between`, `in`, `regex` | `minimum` / `minLength` / `minItems`, `enum`, `pattern` |
+
+- The type comes from the `validate` rules first. Without a rule it is inferred from use: `|int` means integer, a value looped over or passed to `join` is an array, a field with sub-fields is an object or array. Write a `validate` for every request parameter to get accurate documentation.
+- Loop variables are resolved to full paths: `$v.type` inside `for v in $.request.body.users` is listed as `$.request.body.users[*].type`.
+- Paths assigned by `set` are not listed; paths read on its right-hand side are.
+- Nothing is filtered. For request parameters only, keep the fields whose `In` is `body`, `query`, `header` or `pathParams`.
+
+`tpl.Validations()` returns one entry per `validate` tag, with the message. When the message is an expression such as `t("name_required")`, `Message` holds the expression source and `MessageIsExpr` is true:
+
+```json
+{"field": "$.request.body.name",
+ "rules": [{"name": "required"}, {"name": "string"}, {"name": "max", "args": ["100"]}],
+ "message": "t(\"name_required\")", "messageIsExpr": true, "desc": "Order name"}
+```
+
+drusql does not produce the OpenAPI document itself: the route, the HTTP method and the response schema are not in the template, so the caller assembles the document from this metadata.
 
 ## Template syntax
 
@@ -371,6 +428,7 @@ Details:
 - `[*]` in the path is expanded by the index of the parent array and each element is validated separately; `required` detects an element that lacks the field.
 - A `validate` path supports members, indexes and `[*]` only, and `validate` must be at the top level of the template.
 - `message` is an expression: a string or `t("key")`. A default message is used when it is omitted.
+- `desc` is an optional description of the field, e.g. `desc="User name"`. It must be a string literal and is only used for documentation (see [Template metadata](#template-metadata)); it does not affect validation.
 
 When validation fails, `Exec` returns `drusql.ValidationErrors`, which serializes to:
 

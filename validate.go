@@ -82,6 +82,7 @@ func parseRules(s string) ([]rule, error) {
 				return nil, fmt.Errorf("rule \"regex\": %s", err.Error())
 			}
 			r.re = re
+			r.args = []string{pattern}
 		default:
 			return nil, fmt.Errorf("unknown validation rule %q", name)
 		}

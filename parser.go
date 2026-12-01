@@ -95,10 +95,12 @@ type setNode struct {
 }
 
 type validateNode struct {
-	path  *pathExpr
-	rules []rule
-	msg   expr
-	pos   int
+	path   *pathExpr
+	rules  []rule
+	msg    expr
+	msgSrc string // message 表达式在模板里的原文
+	desc   string // 可选的字段说明，只用于生成文档
+	pos    int
 }
 
 var reserved = map[string]bool{
@@ -545,7 +547,7 @@ func (p *tplParser) parseValidate(s rawSeg) (node, error) {
 	for ep.i < len(toks) {
 		name := toks[ep.i]
 		if name.kind != tIdent || ep.i+1 >= len(toks) || toks[ep.i+1].kind != tOp || toks[ep.i+1].text != "=" {
-			return nil, p.errAt(name.pos, "invalid validate attribute; expected rule=... or message=...")
+			return nil, p.errAt(name.pos, "invalid validate attribute; expected rule=..., message=... or desc=...")
 		}
 		ep.i += 2
 		switch name.text {
@@ -561,6 +563,10 @@ func (p *tplParser) parseValidate(s rawSeg) (node, error) {
 			hasRule = true
 			ep.i++
 		case "message":
+			if ep.i >= len(toks) {
+				return nil, p.errAt(name.pos, "message needs a value")
+			}
+			start := toks[ep.i].pos
 			x, err := ep.parseOr()
 			if err != nil {
 				return nil, err
@@ -568,7 +574,18 @@ func (p *tplParser) parseValidate(s rawSeg) (node, error) {
 			if err := p.check(x, false); err != nil {
 				return nil, err
 			}
+			end := s.end - 2 // 标签结尾的 }}
+			if ep.i < len(toks) {
+				end = toks[ep.i].pos
+			}
 			n.msg = x
+			n.msgSrc = strings.TrimSpace(p.src[start:end])
+		case "desc":
+			if ep.i >= len(toks) || toks[ep.i].kind != tString {
+				return nil, p.errAt(name.pos, "desc must be a string literal")
+			}
+			n.desc = toks[ep.i].str
+			ep.i++
 		default:
 			return nil, p.errAt(name.pos, "unknown validate attribute %q", name.text)
 		}
