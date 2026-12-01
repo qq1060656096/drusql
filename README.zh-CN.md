@@ -119,18 +119,104 @@ order by id desc
 | `(*Engine).RegisterFunc(name, minArgs, maxArgs, fn) error` | 注册自定义函数，需在 `Parse` 之前调用 |
 | `(*Template).Exec(data) (*Result, error)` | 执行模板，返回 `Result{SQL string, Args []any}` |
 | `(*Template).Validate(data) (ValidationErrors, error)` | 只做校验，不渲染 SQL |
-| `drusql.Request(body, header) map[string]any` | 构造根数据 `{"request": {"body": ..., "header": ...}}` |
+| `drusql.Input{...}.Data() map[string]any` | 用请求、会话、系统和其他数据构造根数据，见[外部数据](#外部数据) |
+| `drusql.Request(body, header, query) map[string]any` | 只填充 `$.request` 的简写，`query` 可省略 |
+| `drusql.InputFromHTTP(r, opts...) (Input, error)` | 用 `*http.Request` 填好 `Input` 的 `Body`、`Query`、`Header`，见[从 HTTP 请求构造](#从-http-请求构造) |
+| `drusql.WithMaxBodyBytes(n)` | `InputFromHTTP` 的选项：请求体大小上限，默认 1 MB |
+| `drusql.QueryValues(values) map[string]any` | 把 URL 查询参数（`url.Values`）转成模板适用的形式 |
+| `drusql.HeaderValues(header) map[string]any` | 转换请求头（`http.Header`）：key 转小写，取第一个值 |
 | `drusql.Undefined` | 路径不存在时的值，自定义函数可用它判断参数是否缺失 |
 
-`data` 是模板里的根对象 `$`。`body` 和 `header` 可以是解码后的 JSON，也可以是任意 Go 值（map、切片、结构体等，结构体字段名取 `json` 标签）。输入数据不会被修改。
+`data` 是模板里的根对象 `$`，用 `drusql.Input{...}.Data()` 构造；只有请求数据时也可以用简写 `drusql.Request`。值可以是解码后的 JSON，也可以是任意 Go 值（map、切片、结构体等，结构体字段名取 `json` 标签）。输入数据不会被修改。
 
-除了 `request`，还可以往根对象里放其他数据，模板里用 `$.xxx` 访问：
+### 外部数据
+
+模板读到的所有数据都由调用方传入，引擎不会自动填充任何值。只读命名空间有三个，按“数据由谁控制”划分：
+
+| 命名空间 | 谁控制 | 常见内容 |
+| --- | --- | --- |
+| `$.request` | 客户端。不可信，需要校验 | `body`、`query`、`header`、`pathParams` |
+| `$.session` | 服务端（登录态）。可信 | `user_id`、`tenant_id`、`roles` |
+| `$.system` | 服务端（运行环境）。可信 | `now`、`today` |
 
 ```go
-data := drusql.Request(body, header)
-data["tenant"] = map[string]any{"id": 42}
-// 模板：where tenant_id = {{$.tenant.id}}
+data := drusql.Input{
+	Body:       body,                              // $.request.body
+	Query:      drusql.QueryValues(r.URL.Query()), // $.request.query
+	Header:     header,                            // $.request.header
+	PathParams: map[string]any{"id": id},          // $.request.pathParams，如 /orders/{id}
+
+	Session: map[string]any{"user_id": userID, "tenant_id": tenantID}, // $.session
+	System:  map[string]any{"now": time.Now().Format("2006-01-02 15:04:05")}, // $.system
+
+	Vars: map[string]any{"lang": langData}, // 其他根数据，这里是 $.lang
+}.Data()
+
+res, err := tpl.Exec(data)
 ```
+
+```
+update orders
+set status = {{$.request.body.status}}, updated_at = {{$.system.now}}, updated_by = {{$.session.user_id}}
+where id = {{$.request.pathParams.id|int}}
+  and tenant_id = {{$.session.tenant_id}}
+```
+
+- `$.request`、`$.session`、`$.system` 都是只读的，用 `set` 对它们赋值会在加载模板时报错。通过 `Vars` 传入的数据可以用 `set` 改写。
+- 没有传的字段在模板里是 `undefined`。
+- 行级权限必须用 `$.session`，不能用 `$.request`：客户端可以伪造 `$.request.body.user_id`，伪造不了 `$.session.user_id`。
+- session 条件不要包在 `if` 里。直接写时，session 缺失会报错；包在 `if` 里则条件会被悄悄跳过。未登录的请求应在调用 `Exec` 之前拦截，不要依赖 `validate`。
+- `$.system` 适合放一次执行内不变的值，例如当前时间。具体放什么由调用方决定。
+
+### 从 HTTP 请求构造
+
+`drusql.InputFromHTTP` 用一个 `*http.Request` 填好 `Body`、`Query` 和 `Header`。它只依赖标准库的请求对象，所以适用于任何基于 `net/http` 的框架（gin 里传 `c.Request`）。
+
+```go
+in, err := drusql.InputFromHTTP(r)
+if err != nil {
+	// *drusql.BodyDecodeError（JSON 不合法）或 *drusql.BodyTooLargeError
+}
+in.PathParams = pathParams // *http.Request 里没有，见下文
+in.Session = session
+in.System = system
+
+res, err := tpl.Exec(in.Data())
+```
+
+| 字段 | 规则 |
+| --- | --- |
+| `Body` | 只解析 JSON。`Content-Type` 为空、`application/json` 或 `xxx+json` 时读取；其他类型（表单、文件上传）不读取，`Body` 保持为空。请求体为空不算错误 |
+| `Query` | 与 `QueryValues` 相同，见下文 |
+| `Header` | key 只转成小写，其他字符保持原样；同名多值的头只取第一个值 |
+
+- 请求体默认最多读取 1 MB，用 `drusql.InputFromHTTP(r, drusql.WithMaxBodyBytes(n))` 调整，`n <= 0` 表示不限制。
+- 读完后会把内容放回 `r.Body`，之后的处理函数还可以再读一次。
+- 名字里带 `-` 的请求头在模板里要用方括号：`$.request.header['x-lang']`；不带 `-` 的可以用点号：`$.request.header.authorization`。
+
+路径参数不在 `*http.Request` 里，而是由路由保存，需要从你的框架里取，例如 gin：
+
+```go
+params := make(map[string]any, len(c.Params))
+for _, p := range c.Params {
+	params[p.Key] = p.Value
+}
+in.PathParams = params
+```
+
+### 手工构造数据
+
+`drusql.Request(body, header, query)` 是只填充 `$.request` 的简写，`query` 可以省略。
+
+`QueryValues` 把 `url.Values` 转成模板可以直接使用的值：
+
+| 查询串 | 结果 |
+| --- | --- |
+| `?id=5` | `id` 是字符串 `"5"` |
+| `?id=1&id=2` | `id` 是数组 `["1", "2"]` |
+| `?ids[]=1` | `ids` 是数组 `["1"]`；名字以 `[]` 结尾的参数始终是数组 |
+
+查询参数和路径参数的值都是字符串。比较运算和 `int` / `numeric` 规则接受数字形式的字符串，但绑定到数值列之前请用 `|int` 转换：取决于数据库和驱动，字符串参数不一定会被隐式转换。应当是列表的参数请用 `ids[]=` 的写法，这样只有一个值时也是数组，`join` 才能正常工作。
 
 ## 模板语法
 
@@ -307,7 +393,7 @@ err := eng.RegisterFunc("mask", 1, 1, func(args []any) (any, error) {
 ```
 
 - `set` 只有“路径 = 表达式”一种形式，不输出 SQL。默认值用 `default` 函数实现。
-- `$.request` 只读，对它赋值会在加载模板时报错。
+- `$.request`、`$.session`、`$.system` 只读，对它们赋值会在加载模板时报错。
 - 中间层级不存在时自动创建。
 - 循环内的 `set` 只在循环内有效。
 
@@ -464,14 +550,20 @@ where id = {{$.request.body.id}}
 
 ```go
 func handler(w http.ResponseWriter, r *http.Request) {
-	var body map[string]any
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	in, err := drusql.InputFromHTTP(r) // Body, Query, Header
+
+	var tooLarge *drusql.BodyTooLargeError
+	switch {
+	case errors.As(err, &tooLarge):
+		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+		return
+	case err != nil:
 		http.Error(w, "bad json", http.StatusBadRequest)
 		return
 	}
-	header := map[string]any{"lang": r.Header.Get("X-Lang")}
+	in.Session = map[string]any{"user_id": currentUserID(r)}
 
-	res, err := listUsers.Exec(drusql.Request(body, header))
+	res, err := listUsers.Exec(in.Data())
 
 	var verrs drusql.ValidationErrors
 	switch {
@@ -494,6 +586,8 @@ func handler(w http.ResponseWriter, r *http.Request) {
 | 类型 | 何时出现 | 例子 |
 | --- | --- | --- |
 | `*drusql.ParseError` | `Parse` 时 | 标签未闭合、未知函数、`sep` 不是字面量、对 `$.request` 赋值 |
+| `*drusql.BodyDecodeError` | `InputFromHTTP` 时 | 请求体不是合法的 JSON |
+| `*drusql.BodyTooLargeError` | `InputFromHTTP` 时 | 请求体超过大小上限 |
 | `drusql.ValidationErrors` | `Exec` / `Validate` 时 | `validate` 没通过 |
 | `*drusql.ExecError` | `Exec` 时 | `undefined` 落到值占位符、`ident` 的值不在白名单内、`for` 遍历的不是数组、类型转换失败 |
 

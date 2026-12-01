@@ -119,18 +119,104 @@ A `validate` tag therefore takes effect before the SQL, wherever it sits in the 
 | `(*Engine).RegisterFunc(name, minArgs, maxArgs, fn) error` | Registers a custom function. Call it before `Parse` |
 | `(*Template).Exec(data) (*Result, error)` | Executes the template and returns `Result{SQL string, Args []any}` |
 | `(*Template).Validate(data) (ValidationErrors, error)` | Runs validation only, without rendering SQL |
-| `drusql.Request(body, header) map[string]any` | Builds the root data `{"request": {"body": ..., "header": ...}}` |
+| `drusql.Input{...}.Data() map[string]any` | Builds the root data from request, session, system and other values; see [External data](#external-data) |
+| `drusql.Request(body, header, query) map[string]any` | Shorthand that fills `$.request` only; `query` is optional |
+| `drusql.InputFromHTTP(r, opts...) (Input, error)` | Fills `Body`, `Query` and `Header` of an `Input` from a `*http.Request`; see [From an HTTP request](#from-an-http-request) |
+| `drusql.WithMaxBodyBytes(n)` | Option for `InputFromHTTP`: body size limit, 1 MB by default |
+| `drusql.QueryValues(values) map[string]any` | Converts URL query parameters (`url.Values`) into the shape templates expect |
+| `drusql.HeaderValues(header) map[string]any` | Converts request headers (`http.Header`): lowercased keys, first value |
 | `drusql.Undefined` | The value of a path that does not exist; custom functions can test for it |
 
-`data` is the root object `$` of the template. `body` and `header` can be decoded JSON or any Go value (maps, slices, structs; struct fields are addressed by their `json` tag). The input is never modified.
+`data` is the root object `$` of the template. Build it with `drusql.Input{...}.Data()`, or with the `drusql.Request` shorthand when you only have request data. Values can be decoded JSON or any Go value (maps, slices, structs; struct fields are addressed by their `json` tag). The input is never modified.
 
-You can put more than `request` into the root object and read it as `$.xxx`:
+### External data
+
+Everything a template reads is passed in by the caller; the engine fills in nothing on its own. There are three read-only namespaces, split by who controls the data:
+
+| Namespace | Controlled by | Typical content |
+| --- | --- | --- |
+| `$.request` | The client. Untrusted: validate it | `body`, `query`, `header`, `pathParams` |
+| `$.session` | The server (login state). Trusted | `user_id`, `tenant_id`, `roles` |
+| `$.system` | The server (runtime). Trusted | `now`, `today` |
 
 ```go
-data := drusql.Request(body, header)
-data["tenant"] = map[string]any{"id": 42}
-// template: where tenant_id = {{$.tenant.id}}
+data := drusql.Input{
+	Body:       body,                              // $.request.body
+	Query:      drusql.QueryValues(r.URL.Query()), // $.request.query
+	Header:     header,                            // $.request.header
+	PathParams: map[string]any{"id": id},          // $.request.pathParams, e.g. /orders/{id}
+
+	Session: map[string]any{"user_id": userID, "tenant_id": tenantID}, // $.session
+	System:  map[string]any{"now": time.Now().Format("2006-01-02 15:04:05")}, // $.system
+
+	Vars: map[string]any{"lang": langData}, // any other root data, here $.lang
+}.Data()
+
+res, err := tpl.Exec(data)
 ```
+
+```
+update orders
+set status = {{$.request.body.status}}, updated_at = {{$.system.now}}, updated_by = {{$.session.user_id}}
+where id = {{$.request.pathParams.id|int}}
+  and tenant_id = {{$.session.tenant_id}}
+```
+
+- `$.request`, `$.session` and `$.system` are read-only: assigning to them with `set` is a parse error. Data passed in `Vars` can be changed with `set`.
+- A field you do not pass is `undefined` in the template.
+- Row-level permissions must come from `$.session`, never from `$.request`: a client can forge `$.request.body.user_id` but not `$.session.user_id`.
+- Do not wrap a session condition in `if`. Left bare, a missing session fails with an error; inside an `if` the condition would be silently dropped. Reject unauthenticated requests before calling `Exec` rather than relying on `validate`.
+- `$.system` is for values that stay the same during one execution, such as the current time. What goes in it is up to the caller.
+
+### From an HTTP request
+
+`drusql.InputFromHTTP` fills `Body`, `Query` and `Header` from a `*http.Request`. It only needs the standard library request, so it works with any framework built on `net/http` (with gin, pass `c.Request`).
+
+```go
+in, err := drusql.InputFromHTTP(r)
+if err != nil {
+	// *drusql.BodyDecodeError (invalid JSON) or *drusql.BodyTooLargeError
+}
+in.PathParams = pathParams // not available from *http.Request, see below
+in.Session = session
+in.System = system
+
+res, err := tpl.Exec(in.Data())
+```
+
+| Field | Rule |
+| --- | --- |
+| `Body` | JSON only. Read when `Content-Type` is empty, `application/json` or `xxx+json`; other types (forms, uploads) are not read and `Body` stays empty. An empty body is not an error |
+| `Query` | Same as `QueryValues`, see below |
+| `Header` | Keys are lowercased and otherwise unchanged; for a repeated header the first value is used |
+
+- The body is limited to 1 MB by default; change it with `drusql.InputFromHTTP(r, drusql.WithMaxBodyBytes(n))`, where `n <= 0` means no limit.
+- After reading, the body is put back on `r.Body`, so a later handler can read it again.
+- A header whose name contains `-` needs brackets in a template: `$.request.header['x-lang']`. Names without `-` can use a dot: `$.request.header.authorization`.
+
+Path parameters are not part of `*http.Request`; the router keeps them. Take them from your framework, for example with gin:
+
+```go
+params := make(map[string]any, len(c.Params))
+for _, p := range c.Params {
+	params[p.Key] = p.Value
+}
+in.PathParams = params
+```
+
+### Building the data by hand
+
+`drusql.Request(body, header, query)` is a shorthand that fills `$.request` only; `query` is optional.
+
+`QueryValues` turns `url.Values` into values a template can use directly:
+
+| Query string | Result |
+| --- | --- |
+| `?id=5` | `id` is the string `"5"` |
+| `?id=1&id=2` | `id` is the array `["1", "2"]` |
+| `?ids[]=1` | `ids` is the array `["1"]`; a name ending in `[]` is always an array |
+
+Query values and path parameters are always strings. Comparisons and the `int` / `numeric` rules accept numeric strings, but convert with `|int` before binding to a numeric column: depending on the database and driver, a string parameter may not be converted implicitly. For a parameter that should be a list, use the `ids[]=` form so a single value is still an array and `join` works.
 
 ## Template syntax
 
@@ -307,7 +393,7 @@ When validation fails, `Exec` returns `drusql.ValidationErrors`, which serialize
 ```
 
 - `set` has one form, `path = expression`, and emits no SQL. Use the `default` function for default values.
-- `$.request` is read-only; assigning to it is a parse error.
+- `$.request`, `$.session` and `$.system` are read-only; assigning to them is a parse error.
 - Missing intermediate levels are created automatically.
 - A `set` inside a loop only takes effect inside that loop.
 
@@ -464,14 +550,20 @@ where id = {{$.request.body.id}}
 
 ```go
 func handler(w http.ResponseWriter, r *http.Request) {
-	var body map[string]any
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	in, err := drusql.InputFromHTTP(r) // Body, Query, Header
+
+	var tooLarge *drusql.BodyTooLargeError
+	switch {
+	case errors.As(err, &tooLarge):
+		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+		return
+	case err != nil:
 		http.Error(w, "bad json", http.StatusBadRequest)
 		return
 	}
-	header := map[string]any{"lang": r.Header.Get("X-Lang")}
+	in.Session = map[string]any{"user_id": currentUserID(r)}
 
-	res, err := listUsers.Exec(drusql.Request(body, header))
+	res, err := listUsers.Exec(in.Data())
 
 	var verrs drusql.ValidationErrors
 	switch {
@@ -494,6 +586,8 @@ func handler(w http.ResponseWriter, r *http.Request) {
 | Type | When | Examples |
 | --- | --- | --- |
 | `*drusql.ParseError` | During `Parse` | Unclosed tag, unknown function, non-literal `sep`, assignment to `$.request` |
+| `*drusql.BodyDecodeError` | During `InputFromHTTP` | The request body is not valid JSON |
+| `*drusql.BodyTooLargeError` | During `InputFromHTTP` | The request body exceeds the size limit |
 | `drusql.ValidationErrors` | During `Exec` / `Validate` | A `validate` tag failed |
 | `*drusql.ExecError` | During `Exec` | `undefined` reaching a value placeholder, an `ident` value outside the whitelist, `for` over a non-array, a failed type conversion |
 

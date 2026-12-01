@@ -498,8 +498,8 @@ func (p *tplParser) parseSet(s rawSeg) (node, error) {
 		}
 		names = append(names, seg.selectors[0].name)
 	}
-	if names[0] == "request" {
-		return nil, p.errAt(toks[1].pos, "$.request is read-only")
+	if readOnlyRoots[names[0]] {
+		return nil, p.errAt(toks[1].pos, "$.%s is read-only", names[0])
 	}
 	ep := &exprParser{p: p, toks: toks, i: 3, end: s.end}
 	x, err := ep.parseAll()

@@ -162,11 +162,11 @@ func (c *execCtx) renderFor(n *forNode) error {
 	return nil
 }
 
-// snapshotVars 复制 $.request 以外的全部变量，用于让循环内的 set 只在循环内有效。
+// snapshotVars 复制只读命名空间（$.request、$.session、$.system）以外的全部变量，用于让循环内的 set 只在循环内有效。
 func (c *execCtx) snapshotVars() map[string]any {
 	m := make(map[string]any, len(c.root))
 	for k, v := range c.root {
-		if k == "request" {
+		if readOnlyRoots[k] {
 			continue
 		}
 		m[k] = normalize(v)
@@ -176,7 +176,7 @@ func (c *execCtx) snapshotVars() map[string]any {
 
 func (c *execCtx) restoreVars(saved map[string]any) {
 	for k := range c.root {
-		if k != "request" {
+		if !readOnlyRoots[k] {
 			delete(c.root, k)
 		}
 	}
